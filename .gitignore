@@ -29,3 +29,9 @@ keystore.properties
 # CLAUDE.md는 Claude Code가 루트에서만 자동으로 읽어서, 루트에 둔 채 무시만 시킨다.
 /CLAUDE.md
 /skills
+
+# 로컬 비밀값(Garmin 키·비밀번호 등). 절대 커밋하지 말 것.
+.env
+
+# Kotlin 컴파일러 캐시(빌드 산출물).
+.kotlin/
