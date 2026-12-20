@@ -34,14 +34,19 @@ Downloads/strongRunner/웜업러닝_20260820_194125.json
 
 ## 어떻게 동작하나
 
-Garmin은 공개 API가 없어서 웹 로그인 흐름을 그대로 쓴다.
+Garmin Connect 모바일 앱과 같은 로그인 방식을 쓴다.
 
-- **로그인** — WebView로 실제 Garmin SSO 페이지를 띄워 사용자가 직접 로그인한다.
-  앱이 비밀번호를 다루지 않으므로 2단계 인증도 Garmin 쪽이 알아서 처리한다.
-  세션 쿠키만 `EncryptedSharedPreferences`에 저장한다.
-- **API 호출** — OkHttp 같은 외부 클라이언트로 부르면 Cloudflare가 봇으로 보고 403으로 막는다.
-  그래서 로그인 세션을 쥔 **숨은 WebView 안에서 `fetch()`를 실행**하고 결과를
-  `JavascriptInterface`로 받아온다. 쿠키·csrf·TLS 지문이 전부 진짜 브라우저 것이라 막히지 않는다.
+- **로그인** — WebView로 Garmin 모바일 앱이 여는 것과 같은 SSO 로그인 페이지를 띄워 사용자가
+  직접 로그인한다. 앱이 비밀번호를 다루지 않으므로 2단계 인증도 Garmin 쪽이 알아서 처리한다.
+  로그인이 끝나면 나오는 티켓을 **모바일 앱용 토큰**으로 바꿔 `EncryptedSharedPreferences`에
+  저장한다. 토큰은 쓸 때마다 30일씩 연장되므로, 한 달 안에 한 번이라도 앱을 쓰면 다시 로그인할
+  일이 없다(예전 웹 세션 방식은 로그인이 자주 풀렸다).
+- **API 호출** — 토큰으로 `connectapi.garmin.com`(모바일 앱이 쓰는 호스트)을 일반 HTTP로 부른다.
+  액세스 토큰이 만료되면 알아서 갱신한다.
+- **예비 경로** — Garmin이 모바일 앱 식별값을 바꿔 토큰 발급이 막히면, 예전 방식인 웹 로그인 +
+  세션 쿠키로 물러난다. 이때는 OkHttp 같은 외부 클라이언트를 Cloudflare가 403으로 막기 때문에,
+  로그인 세션을 쥔 **숨은 WebView 안에서 `fetch()`를 실행**하고 결과를 `JavascriptInterface`로
+  받아온다.
 - **FIT 파싱** — fit은 바이너리 포맷이라 직접 뜯지 않고 **Garmin 공식 FIT SDK**로
   디코딩한다 (자세한 내용과 링크는 아래
   [FIT SDK로 fit 파일을 읽는 방법](#fit-sdk로-fit-파일을-읽는-방법)).

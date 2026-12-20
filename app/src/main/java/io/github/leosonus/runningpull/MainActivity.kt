@@ -33,9 +33,13 @@ import androidx.lifecycle.lifecycleScope
 import io.github.leosonus.runningpull.data.DownloadSaver
 import io.github.leosonus.runningpull.data.RunningQuotes
 import io.github.leosonus.runningpull.data.SessionManager
+import io.github.leosonus.runningpull.data.TokenStore
 import io.github.leosonus.runningpull.fit.FitParser
 import io.github.leosonus.runningpull.fit.FitResult
+import io.github.leosonus.runningpull.network.GarminAuth
 import io.github.leosonus.runningpull.network.GarminAuthException
+import io.github.leosonus.runningpull.network.GarminClient
+import io.github.leosonus.runningpull.network.GarminTokenTransport
 import io.github.leosonus.runningpull.network.GarminNetworkException
 import io.github.leosonus.runningpull.network.GarminWebBridge
 import io.github.leosonus.runningpull.weather.WeatherClient
@@ -54,7 +58,8 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     private lateinit var sessionManager: SessionManager
-    private lateinit var webBridge: GarminWebBridge
+    private lateinit var tokenStore: TokenStore
+    private lateinit var garmin: GarminClient
     private lateinit var dateButton: Button
 
     private val calendar = Calendar.getInstance()
@@ -62,7 +67,7 @@ class MainActivity : AppCompatActivity() {
     private val loginLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        if (result.resultCode == RESULT_OK && sessionManager.hasSession()) {
+        if (result.resultCode == RESULT_OK && isLoggedIn()) {
             showMainScreen()
         } else {
             Toast.makeText(this, R.string.status_login_failed, Toast.LENGTH_LONG).show()
@@ -80,11 +85,12 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         sessionManager = SessionManager(applicationContext)
+        tokenStore = TokenStore(applicationContext)
         enableEdgeToEdge()
         setContentView(R.layout.activity_main)
         applyWindowInsets()
 
-        if (sessionManager.hasSession()) {
+        if (isLoggedIn()) {
             showMainScreen()
         } else {
             showWelcomeScreen()
@@ -157,7 +163,7 @@ class MainActivity : AppCompatActivity() {
         // 메인 화면 상단은 앱 배경색이라 상태바 아이콘은 테마를 따라가면 된다.
         setDarkStatusBarIcons(!isNightMode())
 
-        webBridge = GarminWebBridge(findViewById<WebView>(R.id.dataWebView))
+        garmin = createGarminClient()
 
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasStoragePermission()) {
             storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -249,7 +255,7 @@ class MainActivity : AppCompatActivity() {
         val targetDate = selectedDateString()
         statusText.text = "$targetDate 러닝 기록을 조회하는 중..."
 
-        val activities = webBridge.fetchActivitiesForDate(targetDate)
+        val activities = garmin.fetchActivitiesForDate(targetDate)
         val runs = activities.filter { it.isRunning }.sortedBy { it.startTimeLocal }
 
         if (runs.isEmpty()) {
@@ -267,7 +273,7 @@ class MainActivity : AppCompatActivity() {
         var vo2MaxMeasuredDate: String? = null
         var vo2MaxError: String? = null
         try {
-            val maxMet = webBridge.fetchVo2Max(targetDate)
+            val maxMet = garmin.fetchVo2Max(targetDate)
             vo2Max = maxMet?.value
             vo2MaxMeasuredDate = maxMet?.measuredDate
         } catch (e: GarminAuthException) {
@@ -284,7 +290,7 @@ class MainActivity : AppCompatActivity() {
         var ltMeasuredDate: String? = null
         var ltError: String? = null
         try {
-            val lt = webBridge.fetchLactateThreshold(targetDate)
+            val lt = garmin.fetchLactateThreshold(targetDate)
             ltHeartRate = lt.heartRate
             ltPace = lt.speedMps?.let { formatPace(it) }
             ltPaceSecPerKm = lt.speedMps?.let { if (it > 0) 1000.0 / it else null }
@@ -302,7 +308,7 @@ class MainActivity : AppCompatActivity() {
         var ltPowerMeasuredDate: String? = null
         var ltPowerError: String? = null
         try {
-            val power = webBridge.fetchLactateThresholdPower(targetDate)
+            val power = garmin.fetchLactateThresholdPower(targetDate)
             ltPowerWatts = power.watts
             ltPowerPerKg = power.wattsPerKg?.let { Math.round(it * 100) / 100.0 }
             ltPowerMeasuredDate = power.measuredDate
@@ -315,11 +321,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         // 러닝 심박 존 계산에 쓰이는 최대심박수. 날짜 파라미터가 없어 항상 "현재" 설정값이다
-        // (VO2max/LT처럼 그 시점 값을 못 가져온다 — GarminWebBridge.fetchMaximumHeartRate 참고).
+        // (VO2max/LT처럼 그 시점 값을 못 가져온다 — GarminClient.fetchMaximumHeartRate 참고).
         var maxHeartRateBpm: Double? = null
         var maxHeartRateError: String? = null
         try {
-            maxHeartRateBpm = webBridge.fetchMaximumHeartRate()
+            maxHeartRateBpm = garmin.fetchMaximumHeartRate()
         } catch (e: GarminAuthException) {
             throw e
         } catch (e: CancellationException) {
@@ -335,7 +341,7 @@ class MainActivity : AppCompatActivity() {
             val label = "(${index + 1}/${runs.size})"
             try {
                 statusText.text = "$label \"${run.name}\" fit 파일 다운로드 중..."
-                val fitBytes = webBridge.downloadFitFile(run.id)
+                val fitBytes = garmin.downloadFitFile(run.id)
 
                 statusText.text = "$label \"${run.name}\" JSON으로 변환 중..."
                 val fit = FitParser.parse(fitBytes, recordSampleIntervalSec)
@@ -721,6 +727,21 @@ class MainActivity : AppCompatActivity() {
         return summary.toString()
     }
 
+    /** 모바일 앱 토큰이 있거나(기본), 예비 경로인 웹 세션 쿠키가 있으면 로그인된 상태다. */
+    private fun isLoggedIn(): Boolean = tokenStore.hasTokens() || sessionManager.hasSession()
+
+    /**
+     * 토큰이 있으면 `connectapi.garmin.com`을 직접 부르고, 숨은 WebView는 아예 띄우지 않는다.
+     * 토큰 없이 웹 세션만 있을 때(토큰 교환이 안 돼 웹 로그인으로 물러났을 때, 또는 전환 전에
+     * 로그인해 둔 상태)만 기존 WebView fetch 방식을 쓴다.
+     */
+    private fun createGarminClient(): GarminClient =
+        if (tokenStore.hasTokens()) {
+            GarminClient(GarminTokenTransport(GarminAuth(tokenStore)))
+        } else {
+            GarminClient(GarminWebBridge(findViewById<WebView>(R.id.dataWebView)))
+        }
+
     /** 세션이 만료됐을 때 저장된 세션을 버리고 다시 로그인할지 물어본다. */
     private fun promptRelogin() {
         if (isFinishing || isDestroyed) return
@@ -770,9 +791,12 @@ class MainActivity : AppCompatActivity() {
     /**
      * 저장된 세션만 지우면 WebView에 남은 쿠키로 비밀번호 없이 다시 로그인돼버린다.
      * 실제로 로그아웃이 되려면 쿠키와 웹 저장소(csrf 토큰이 여기 있다)까지 함께 비워야 한다.
+     * 모바일 앱 토큰도 지운다. SSO 쿠키(`CASTGC`)까지 지워야 다음 로그인에서 비밀번호를 다시
+     * 묻는다 — 안 지우면 로그인 버튼만 눌러도 바로 새 토큰이 발급된다(2026-12-20 실측).
      */
     private fun clearLoginState() {
         sessionManager.clearSession()
+        tokenStore.clear()
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
         WebStorage.getInstance().deleteAllData()
